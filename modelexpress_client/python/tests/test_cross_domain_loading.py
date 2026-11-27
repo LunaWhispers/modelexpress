@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -8,7 +9,7 @@ import pytest
 import torch
 
 from modelexpress import p2p_pb2
-from modelexpress.adapter import EngineAdapter, StrategyRecoveryError
+from modelexpress.adapter import EngineAdapter, StrategyFailed, StrategyRecoveryError
 from modelexpress.load_strategy.context import LoadContext, LoadResult
 from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
 from modelexpress.load_strategy.tcp_strategy import TcpStrategy
@@ -246,6 +247,170 @@ def run_loading(case):
         case.ctx,
         [RdmaStrategy(), TcpStrategy(), Storage()],
     )
+
+
+@pytest.mark.parametrize(
+    "domains,failures,expected_reads",
+    [
+        (["a", "b"], [], [("auto", "same")]),
+        (["b", "b"], [], [("tcp", "same")]),
+        (
+            ["a", "a"],
+            [("auto", "same")],
+            [("auto", "same"), ("auto", "cross")],
+        ),
+        (
+            ["a", "b"],
+            [("auto", "same"), ("tcp", "same")],
+            [("auto", "same"), ("tcp", "same"), ("tcp", "cross")],
+        ),
+    ],
+    ids=["same-domain", "cross-domain", "next-source", "tcp-fallback"],
+)
+def test_reload_receives_into_existing_model(loading, domains, failures, expected_reads):
+    ctx = loading.ctx
+    ctx.is_reload = True
+    ctx.loaded_identity = p2p_pb2.SourceIdentity()
+    ctx.loaded_identity.CopyFrom(ctx.identity)
+    ctx.require_exact_tensor_catalog = True
+    for source, domain in zip(loading.sources, domains):
+        source.topology["fabric"] = domain
+    ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
+        instances=loading.sources
+    )
+    loading.failures.update(failures)
+    model = torch.nn.Linear(2, 2, bias=False)
+    weight = model.weight
+    address = weight.data_ptr()
+    hooks = (
+        "prepare_rdma_target",
+        "before_rdma_receive",
+        "prepare_rdma_target_from_manifest",
+        "after_rdma_receive",
+        "reinit_for_retry",
+        "begin_streaming_reload",
+        "end_streaming_reload",
+    )
+    for hook in hooks:
+        setattr(ctx.adapter, hook, MagicMock(side_effect=AssertionError(hook)))
+
+    result = execute_load_strategies(model, ctx, [RdmaStrategy(), TcpStrategy(), Storage()])
+
+    assert result is model
+    assert model.weight is weight and weight.data_ptr() == address
+    assert torch.all(weight == 7)
+    assert [e[1:] for e in loading.events if e[0] == "read"] == expected_reads
+    ctx.mx_client.list_sources.assert_called_once()
+    assert loading.events[-1] == ("publish",)
+    assert ctx.nixl_manager.ucx_mode == "auto"
+    for manager in loading.managers:
+        for call in manager.receive_from_source.call_args_list:
+            assert call.kwargs["require_exact_match"] is True
+    for hook in hooks:
+        getattr(ctx.adapter, hook).assert_not_called()
+
+
+@pytest.mark.parametrize("next_attempt", ["auto", "tcp", "storage"])
+def test_reload_clears_failed_receive_frames_before_retry(
+    loading, monkeypatch, next_attempt
+):
+    ctx = loading.ctx
+    ctx.is_reload = True
+    ctx.loaded_identity = ctx.identity
+    loading.sources[1].topology["fabric"] = "a"
+    ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
+        instances=loading.sources if next_attempt == "auto" else [loading.sources[0]]
+    )
+    retained = []
+    create = p2p._init_nixl_manager
+
+    def init(*args, **kwargs):
+        manager = create(*args, **kwargs)
+        original_receive = manager.receive_from_source.side_effect
+
+        def receive(**kwargs):
+            assert all(ref() is None for ref in retained)
+            if not retained or next_attempt == "storage":
+                allocation = torch.empty(1)
+                retained.append(weakref.ref(allocation))
+                raise TimeoutError("READ timed out")
+            return original_receive(**kwargs)
+
+        manager.receive_from_source.side_effect = receive
+        return manager
+
+    original_storage = Storage.load
+
+    def storage(self, result, ctx):
+        assert all(ref() is None for ref in retained)
+        return original_storage(self, result, ctx)
+
+    monkeypatch.setattr(p2p, "_init_nixl_manager", init)
+    monkeypatch.setattr(Storage, "load", storage)
+    model = torch.nn.Linear(2, 2, bias=False)
+    assert execute_load_strategies(
+        model, ctx, [RdmaStrategy(), TcpStrategy(), Storage()]
+    ) is model
+    assert retained and all(ref() is None for ref in retained)
+    assert torch.all(model.weight == (9 if next_attempt == "storage" else 7))
+    assert ("rebuild",) not in loading.events
+
+
+@pytest.mark.parametrize("loaded_model", [None, "other-model"])
+def test_reload_identity_mismatch_skips_both_p2p_strategies(loading, loaded_model):
+    loading.ctx.is_reload = True
+    if loaded_model:
+        loading.ctx.loaded_identity = p2p_pb2.SourceIdentity(model_name=loaded_model)
+    assert torch.all(run_loading(loading).weight == 9)
+    loading.ctx.mx_client.list_sources.assert_not_called()
+    assert not loading.managers
+
+
+def test_failed_reload_does_not_publish_partial_weights(loading, monkeypatch):
+    loading.ctx.is_reload = True
+    loading.ctx.loaded_identity = loading.ctx.identity
+    loading.failures.update([("auto", "same"), ("tcp", "same"), ("tcp", "cross")])
+    model = torch.nn.Linear(2, 2, bias=False)
+
+    def fail(self, result, ctx):
+        assert result.model is model
+        with torch.no_grad():
+            result.model.weight[0, 0] = -1
+        raise StrategyFailed("storage unavailable", mutated=True)
+
+    monkeypatch.setattr(Storage, "load", fail)
+    with pytest.raises(RuntimeError, match="No loading strategy succeeded"):
+        execute_load_strategies(
+            model, loading.ctx, [RdmaStrategy(), TcpStrategy(), Storage()]
+        )
+    assert ("rebuild",) not in loading.events
+    assert ("publish",) not in loading.events
+    assert loading.ctx.nixl_manager is None
+
+
+def test_consecutive_reloads_discover_sources_again(loading):
+    ctx = loading.ctx
+    ctx.is_reload = True
+    ctx.loaded_identity = ctx.identity
+    model = torch.nn.Linear(2, 2, bias=False)
+    strategies = [RdmaStrategy(), TcpStrategy(), Storage()]
+    assert execute_load_strategies(model, ctx, strategies) is model
+
+    # The engine withdraws the previous publication before reloading.
+    RdmaStrategy().rollback(ctx)
+    ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(
+        instances=[loading.sources[1]]
+    )
+    with torch.no_grad():
+        model.weight.zero_()
+    assert execute_load_strategies(model, ctx, strategies) is model
+    assert torch.all(model.weight == 7)
+    assert [e for e in loading.events if e[0] == "read"] == [
+        ("read", "auto", "same"),
+        ("read", "tcp", "cross"),
+    ]
+    assert ctx.mx_client.list_sources.call_count == 2
+    assert loading.events.count(("publish",)) == 2
 
 
 @pytest.mark.parametrize("domain", [None, " \t"])
@@ -501,7 +666,11 @@ def test_registration_cleanup_failure_stops_loading(loading, channel):
 
 
 @pytest.mark.parametrize("peer_model_failure", [False, True])
-def test_successful_rank_follows_peer_failure(loading, peer_model_failure):
+@pytest.mark.parametrize("reload", [False, True])
+def test_successful_rank_follows_peer_failure(loading, peer_model_failure, reload):
+    loading.ctx.is_reload = reload
+    loading.ctx.loaded_identity = loading.ctx.identity
+
     def gather(state):
         phase, value = state
         if phase == "load:rdma":
@@ -518,7 +687,7 @@ def test_successful_rank_follows_peer_failure(loading, peer_model_failure):
         if peer_model_failure
         else [("read", "auto", "same"), ("read", "tcp", "same")]
     )
-    assert ("rebuild",) in loading.events
+    assert (("rebuild",) in loading.events) is not reload
     assert loading.events.count(("publish",)) == 1
 
 
@@ -532,7 +701,6 @@ def test_domain_change_excludes_auto_but_not_tcp(loading):
     "field,value",
     [
         ("p2p_role", "draft"),
-        ("is_reload", True),
         ("skip_rdma", True),
         ("p2p_enabled", False),
     ],
@@ -551,7 +719,10 @@ def test_list_failure_is_not_retried_by_tcp(loading):
 
 
 @pytest.mark.parametrize("channel", ["auto", "tcp"])
-def test_source_retry_cleanup_failure_remains_fatal(loading, monkeypatch, channel):
+@pytest.mark.parametrize("reload", [False, True])
+def test_source_retry_cleanup_failure_remains_fatal(loading, monkeypatch, channel, reload):
+    loading.ctx.is_reload = reload
+    loading.ctx.loaded_identity = loading.ctx.identity
     for source in loading.sources:
         source.topology["fabric"] = "a" if channel == "auto" else "b"
     loading.ctx.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(

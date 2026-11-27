@@ -959,11 +959,17 @@ collides across ranks. MX rejects those versions before creating the receiver;
 upgrade the CUDA-matching NIXL wheel to enable this path. Fixed-port automatic
 receivers keep their existing version requirements.
 
-This release enables `adaptive` for main-model first loads with CUDA and direct
-worker discovery. With `MX_NIXL_BACKEND=LIBFABRIC`, the target retains P2P through
+This release enables `adaptive` for main-model first loads and vLLM main-model
+reloads with CUDA and direct worker discovery. Reload uses the existing model
+buffers and requires the loaded and requested weight identities to match.
+Restoring a model from another loader (`restore=True`) requires a pinned revision
+and an exact tensor catalog; TCP preserves these checks. Reloads without an
+eligible P2P identity use storage.
+
+With `MX_NIXL_BACKEND=LIBFABRIC`, the target retains P2P through
 LIBFABRIC, restricted to the domain when configured, and skips the UCX-only TCP
-strategy. If no eligible source succeeds, it continues to storage loading. Draft, reload, and Service discovery
-skip P2P under `adaptive` and retain storage loading. SGLang `transfer_engine`
+strategy. If no eligible source succeeds, it continues to storage loading. Draft
+and Service discovery skip P2P under `adaptive` and retain storage loading. SGLang `transfer_engine`
 skips peer transfer. Remote JIT cache fetching is deferred under `adaptive`;
 the engine compiles locally.
 `required` and `preferred` retain their existing behavior.

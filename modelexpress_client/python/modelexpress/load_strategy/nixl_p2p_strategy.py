@@ -206,7 +206,6 @@ class NixlP2PStrategy(LoadStrategy):
         if adaptive_enabled():
             if (
                 ctx.p2p_role != "main"
-                or ctx.is_reload
                 or ctx.accelerator_backend.name != "cuda"
                 or getattr(ctx.mx_client, "REQUIRES_P2P_METADATA", False) is True
             ):
@@ -385,9 +384,10 @@ class NixlP2PStrategy(LoadStrategy):
                     ) from cleanup_error
                 # A reload target is the engine's live model; the next
                 # candidate overwrites it in place, see execute_load_strategies.
+                if e.mutated:
+                    clear_exception_tracebacks(e)
                 if e.mutated and not ctx.is_reload:
                     try:
-                        clear_exception_tracebacks(e)
                         reinitialized = ctx.adapter.reinit_for_retry(result)
                         # LoadResult is the stable envelope shared with the
                         # outer strategy chain. Some adapters return a new
